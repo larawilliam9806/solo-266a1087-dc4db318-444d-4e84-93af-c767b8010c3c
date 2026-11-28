@@ -3,5 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
+"$PY" tests/sniffer_unit_test.py
 "$PY" tests/e2e_test.py
 "$PY" tests/frame_stress_test.py
+"$PY" tests/hpack_measure_test.py

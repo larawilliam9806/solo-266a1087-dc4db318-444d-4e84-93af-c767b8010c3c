@@ -65,6 +65,27 @@
   }
   .errbox { color: var(--err); margin: 8px 0; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .measure {
+    margin-bottom: 18px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px;
+  }
+  .measure h3 { margin: 0 0 6px; font-size: 15px; }
+  .measure .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+  .measure table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+  .measure th, .measure td {
+    border: 1px solid var(--line); padding: 6px 10px; text-align: left; font-size: 13px;
+  }
+  .measure th { color: var(--muted); font-weight: 500; }
+  .mono { font-family: ui-monospace, monospace; }
+  .badge.waiting_ack { background: #92400e; color: var(--warn); }
+  .badge.running { background: #1d4ed8; }
+  .badge.timeout { background: #7f1d1d; color: var(--err); }
+  .badge.incomplete { background: #7f1d1d; color: var(--err); }
+  .muted { color: var(--muted); }
+  .totalbox {
+    margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+    background: #0f172a; border: 1px solid var(--line); font-size: 14px;
+  }
 </style>
 </head>
 <body>
@@ -84,6 +105,23 @@
 <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span>
   <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span></div>
 <div id="err" class="errbox"></div>
+
+<div class="measure">
+  <h3>HPACK 动态表头块字节测量（关闭/开启动态表对比）</h3>
+  <div class="hint">
+    每次只测一组：选择表容量后，沿当前这条 HTTP/2 连接发出
+    SETTINGS_HEADER_TABLE_SIZE；收到本次 SETTINGS 的 ACK 后才连发
+    <b id="m-req-count">3</b> 次 <b id="m-req-file">file-a</b> 请求。
+    等待确认与测量期间，已有下载在同一连接上照常收发。发出 SETTINGS 后
+    <b id="m-timeout">3</b> 秒未确认则提示超时、可重测；迟到的 ACK 只对应原设置，不补发请求。
+    字节按实际收到的 HPACK 头块统计（HEADERS + CONTINUATION、跨多次读取均计全），只计本组响应。
+  </div>
+  <div class="row">
+    <button id="btn-measure-0">测量：动态表容量 0 字节（关闭动态表）</button>
+    <button id="btn-measure-4096" class="secondary">测量：动态表容量 4096 字节</button>
+  </div>
+  <div id="measure-body"><div class="hint">尚未测量。</div></div>
+</div>
 
 <div class="grid" id="streams"></div>
 
@@ -156,6 +194,49 @@ function renderStream(s) {
 
 async function act(url) { await call(url); await poll(); }
 
+function renderMeasure(st) {
+  const m = st.measurement;
+  const sizes = st.measure_table_sizes || [0, 4096];
+  const busy = m && !['timeout', 'completed', 'incomplete'].includes(m.phase);
+  for (const sz of sizes) {
+    const btn = $('btn-measure-' + sz);
+    if (btn) btn.disabled = !!busy;
+  }
+  $('m-req-count').textContent = st.measure_requests || 3;
+  $('m-req-file').textContent = st.measure_file || 'file-a';
+  $('m-timeout').textContent = m ? m.ack_timeout_seconds : 3;
+  const box = $('measure-body');
+  if (!m) { box.innerHTML = '<div class="hint">尚未测量。</div>'; return; }
+  const rows = m.streams.map((s, i) => `
+    <tr>
+      <td>第 ${i + 1} 次（流 #${s.stream_id}）</td>
+      <td class="mono">${s.complete ? fmt(s.header_block_bytes) + ' 字节' : '—（头块未收齐）'}</td>
+    </tr>`).join('');
+  let totalHtml;
+  if (m.phase === 'completed') {
+    totalHtml = `<div class="totalbox">表容量 <b>${fmt(m.table_size)}</b> 字节：
+      本组 ${m.streams.length} 路响应 HPACK 头块合计
+      <b class="mono">${fmt(m.total_header_block_bytes)} 字节</b></div>`;
+  } else if (m.phase === 'incomplete') {
+    totalHtml = `<div class="totalbox" style="color:var(--err)">测量未完成：${m.incomplete_reason || '头块未收齐'}；整组总数留空。</div>`;
+  } else if (m.phase === 'timeout') {
+    totalHtml = `<div class="totalbox" style="color:var(--warn)">SETTINGS 发出后 ${m.ack_timeout_seconds} 秒未收到 ACK，测量超时，可重测。`
+      + (m.late_ack_at ? '（迟到的 ACK 已记录，仅对应原设置，未补发请求）' : '') + '</div>';
+  } else {
+    totalHtml = `<div class="totalbox muted">整组总数待 ${m.streams.length || 3} 路头块全部收齐后统计。</div>`;
+  }
+  box.innerHTML = `
+  <table>
+    <thead><tr><th>响应</th><th>实际收到的 HPACK 头块字节</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>
+  <div class="row" style="margin-top:10px">
+    <span class="badge ${m.phase}">${m.phase_text}</span>
+    <span class="muted">测量 #${m.seq} · 表容量 ${fmt(m.table_size)} 字节</span>
+  </div>
+  ${totalHtml}`;
+}
+
 async function poll() {
   const r = await fetch('/api/status');
   const st = await r.json();
@@ -166,6 +247,7 @@ async function poll() {
   if (st.connect_error) $('err').textContent = st.connect_error;
   $('streams').innerHTML = st.streams.map(renderStream).join('')
       || '<div class="hint">点击「启动演示」开始。</div>';
+  renderMeasure(st);
   $('logs').textContent = st.logs.slice().reverse().join('\n');
 }
 
@@ -173,6 +255,8 @@ $('btn-start').onclick = async () => { await call('/api/start'); await poll(); }
 $('btn-reset').onclick = async () => { await call('/api/reset'); await poll(); };
 $('btn-open-a').onclick = async () => { await call('/api/open', {file_name:'file-a'}); await poll(); };
 $('btn-open-b').onclick = async () => { await call('/api/open', {file_name:'file-b'}); await poll(); };
+$('btn-measure-0').onclick = async () => { await call('/api/measure', {table_size: 0}); await poll(); };
+$('btn-measure-4096').onclick = async () => { await call('/api/measure', {table_size: 4096}); await poll(); };
 poll();
 setInterval(poll, 1000);
 </script>

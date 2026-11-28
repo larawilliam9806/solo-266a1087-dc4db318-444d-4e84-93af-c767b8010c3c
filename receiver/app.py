@@ -62,6 +62,25 @@ def open_stream():
         return jsonify({"error": str(exc)}), 502
 
 
+@app.post("/api/measure")
+def measure():
+    """HPACK 头块测量：body {"table_size": 0|4096}，每次只测一组。"""
+    if not request.is_json or "table_size" not in (request.json or {}):
+        return jsonify({"error": "请在请求体中提供 table_size（0 或 4096）"}), 400
+    try:
+        table_size = int(request.json["table_size"])
+    except (TypeError, ValueError):
+        return jsonify({"error": "table_size 必须是整数 0 或 4096"}), 400
+    try:
+        return jsonify(manager.start_measurement(table_size))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+
 @app.post("/api/reset")
 def reset_demo():
     return jsonify(manager.reset_demo())

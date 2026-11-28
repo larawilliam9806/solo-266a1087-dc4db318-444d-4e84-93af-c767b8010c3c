@@ -23,6 +23,10 @@
    可立即在同一连接上开新流下载。
 7. 页面实时显示每路流的**已消费字节、待消费（缓冲）字节、接收窗口余量和
    SHA-256 校验结果**，并提供已完成文件的下载入口。
+8. 联调页内置 **HPACK 动态表头块测量入口**：选择 0 或 4096 字节的
+   `SETTINGS_HEADER_TABLE_SIZE`，沿当前这条 h2 连接发出设置，**收到本次
+   SETTINGS 的 ACK 后**才连发三次 `file-a` 请求，按流及整组展示实际收到的
+   HPACK 头块字节数（详见下文「HPACK 头块测量」）。
 
 ## 目录结构
 
@@ -37,12 +41,15 @@
 ├── receiver/
 │   ├── Dockerfile
 │   ├── requirements.txt      # flask + h2
-│   ├── h2_client.py          # h2c 接收端：单连接多流、64KiB/流缓冲、暂停/继续/取消
+│   ├── frame_sniffer.py      # 入站帧切分：统计 HEADERS+CONTINUATION 的 HPACK 头块字节
+│   ├── h2_client.py          # h2c 接收端：单连接多流、64KiB/流缓冲、暂停/继续/取消、HPACK 测量
 │   ├── app.py                # Flask 联调页与 JSON API
 │   └── templates/index.html  # 状态面板（自动 1s 轮询）
 └── tests/
     ├── e2e_test.py           # 36 项端到端断言
-    └── frame_stress_test.py  # 帧级单连接验证 + 4 路并发/取消压力测试
+    ├── frame_stress_test.py  # 帧级单连接验证 + 4 路并发/取消压力测试
+    ├── sniffer_unit_test.py  # 帧切分器单元测试（CONTINUATION/填充/优先级/碎片化读取）
+    └── hpack_measure_test.py # HPACK 头块测量端到端（ACK/超时/迟到 ACK/RST/断线/CONTINUATION）
 ```
 
 ## 用 docker compose 启动
@@ -90,7 +97,50 @@ python tests/e2e_test.py
 
 # 帧级抓包 + 4 路并发取消压力测试
 python tests/frame_stress_test.py
+
+# HPACK 头块测量（ACK/3 秒超时/迟到 ACK/RST/断线/CONTINUATION，45 项断言）
+python tests/hpack_measure_test.py
+
+# 帧切分器单元测试（7 项断言）
+python tests/sniffer_unit_test.py
+
+# 或一键全部运行
+bash tests/run_all.sh
 ```
+
+## HPACK 头块测量
+
+用于核对**关闭 HPACK 动态表前后，响应头各占多少字节**。页面「HPACK 动态表
+头块字节测量」卡片提供两个入口，每次只测一组：
+
+1. 选择表容量 **0（关闭动态表）** 或 **4096 字节**，沿联调页正在使用的那一条
+   h2 连接发出 `SETTINGS_HEADER_TABLE_SIZE`；
+2. 客户端等待**本次 SETTINGS 的 ACK**，收到确认后才在该连接上连发三次
+   `file-a` 请求。等待确认与测量期间，**已有下载（含暂停流）照常收发**，
+   测量流自动消费、不影响流控演示；
+3. 发出 SETTINGS 后 **3 秒仍未收到 ACK** 则标记超时并提示可重测；若 ACK
+   之后才迟到，它**仍只对应原来那批设置**，只做记录、绝不补发请求；
+4. 页面按流列出每路响应**实际收到的 HPACK 头块字节数**，三路收齐后给出整组
+   总数；只计本组测量流的响应，历史流与其它操作的头块不计入；
+5. 若断线（对端关连接 / GOAWAY / socket 异常）或流被 `RST_STREAM` 提前终止
+   导致头块未收齐，该组标明**测量未完成**，逐流未收齐项显示 `—`，**整组总数
+   留空（null）**。
+
+**字节口径**：h2 库只暴露解码后的头字段，不给出线上头块长度，因此
+`receiver/frame_sniffer.py` 在不触碰 h2 状态机的前提下，对入站原始字节做帧级
+切分，累计每个流 `HEADERS`（去掉 9 字节帧头、填充与优先级字段）加
+`CONTINUATION` 承载的头块片段；切分器带跨 `recv()` 的缓冲，头块跨多次读取或
+拆成多帧也能计全，遇到 `END_HEADERS` 才回调一次完整头块长度。
+
+典型结果（同一连接、同一组 5 个响应头，三次 `file-a`）：
+
+| 表容量 | 第 1 路 | 第 2 路 | 第 3 路 | 整组合计 |
+| --- | --- | --- | --- | --- |
+| 0（关闭） | 96 B | 95 B | 95 B | 286 B |
+| 4096 | 98 B | 5 B | 5 B | 108 B |
+
+4096 组第一路略大，是因为该头块携带了 1 字节动态表容量更新；后两路的重复头
+字段全部命中动态表索引，单路压缩到 5 字节。
 
 ## HTTP API 速览
 
@@ -100,6 +150,7 @@ python tests/frame_stress_test.py
 | `POST` | `/api/resume/<stream_id>` | 继续暂停流，沿原流收齐并校验 |
 | `POST` | `/api/cancel/<stream_id>` | RST_STREAM 取消，释放缓冲/句柄，连接保持 |
 | `POST` | `/api/open` | body `{"file_name":"file-a"}`，同连接新开一路 |
+| `POST` | `/api/measure` | body `{"table_size":0\|4096}`，发起一组 HPACK 头块测量（进行中再发返回 409） |
 | `POST` | `/api/reset` | 关闭连接、清空所有流，下次启动重新建连 |
 | `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态与事件日志 |
 | `GET` | `/download/<stream_id>` | 下载该流落盘的完整文件 |
@@ -120,3 +171,8 @@ python tests/frame_stress_test.py
   `local_flow_control_window()` 是发送视角的出站窗口，二者含义不同。
 - **取消的释放语义**：发送端收到 `RST_STREAM` 后停止该流线程、关闭文件句柄；
   接收端清空 `bytearray` 缓冲、关闭落盘句柄，连接与其余流不受影响。
+- **HPACK 测量为何独立切帧**：h2 的 `ResponseReceived` 只给解码后的头字段，
+  拿不到线上实际传输的头块字节。`frame_sniffer.py` 旁路解析入站字节，只统计
+  `HEADERS`/`CONTINUATION` 的头块片段（不含帧头、填充、优先级、DATA），并在
+  `END_HEADERS` 时按流回调；测量 SETTINGS 的 ACK 用其 `changed_settings` 中的
+  `HEADER_TABLE_SIZE` 与本组设置双向核对，迟到 ACK 仅记录、不触发请求。
